@@ -231,6 +231,8 @@
   .usage td .desc { display: block; color: var(--faint); font-size: 11px; }
   .usage tfoot td { color: var(--text); font-weight: 600; border-bottom: 0; }
   .usage .unpriced { color: var(--changes); }
+  .usage td .asked { display: block; color: var(--faint); font-size: 11px; }
+  .usage .mismatch, .usage .mismatch .asked, .note.mismatch { color: var(--changes); }
 
   footer {
     padding: 0 32px 32px; font-family: var(--mono); font-size: 11px; color: var(--faint);
@@ -380,17 +382,20 @@ function usageTable(job) {
   const cost = (c) => c === null ? '<span class="unpriced">no price</span>' : `$${c.toFixed(4)}`
   const body = rows.map((r) => `<tr>
       <td>${esc(r.agent)}<span class="desc">${esc(r.description)}</span></td>
-      <td>${esc(r.model)}</td>
+      <td${r.model_mismatch ? ` class="mismatch" title="${esc(`asked for ${r.requested_model}, ran on ${r.model}`)}"` : ''}>${esc(r.model)}${r.requested_model ? `<span class="asked">asked: ${esc(r.requested_model)}${r.model_mismatch ? ' ≠' : ''}</span>` : ''}</td>
       ${keys.map((k) => `<td>${num(r[k])}</td>`).join('')}
       <td>${cost(r.cost_usd)}</td></tr>`).join('')
   const note = job.unpriced_models?.length
     ? `<p class="note">* Total leaves out ${esc(job.unpriced_models.join(', '))}: add a price to <code>prices_usd_per_mtok</code> in factory/config.json.</p>` : ''
+  const mismatched = rows.filter((r) => r.model_mismatch)
+  const warn = mismatched.length
+    ? `<p class="note mismatch">${mismatched.length} agent${mismatched.length > 1 ? 's' : ''} ran on a different model than ${mismatched.length > 1 ? 'they' : 'it'} asked for (${esc([...new Set(mismatched.map((r) => r.agent))].join(', '))}). Check the model aliases your Claude Code setup resolves.</p>` : ''
   return `<h1>Tokens and cost</h1>
     <table class="usage">
       <thead><tr><th>agent</th><th>model</th><th>calls</th><th>input</th><th>output</th><th>cache write</th><th>cache read</th><th>cost</th></tr></thead>
       <tbody>${body}</tbody>
       <tfoot><tr><td>total</td><td></td>${keys.map((k) => `<td>${num(sum[k])}</td>`).join('')}<td>${money(job)}</td></tr></tfoot>
-    </table>${note}
+    </table>${note}${warn}
     <p class="note">Subagents only, API-equivalent prices. The orchestrator session is shared by every job and isn’t counted.</p>`
 }
 

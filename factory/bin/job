@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env python
 """The only writer of factory/jobs/<job-id>/job.json.
 
 Every stage change goes through `advance`, which checks the files that justify
@@ -26,14 +26,14 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
+if os.name == "nt":
     import msvcrt
+else:
+    import fcntl
 
 REPO = Path(__file__).resolve().parents[2]
 FACTORY = REPO / "factory"
@@ -82,23 +82,35 @@ def run(cmd, cwd=REPO, check=True):
     return res
 
 
+def _gh_candidates():
+    """Usual install locations of the GitHub CLI, for when it isn't on PATH."""
+    home = Path.home()
+    if sys.platform == "win32":
+        bases = [os.environ.get(v) for v in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")]
+        return [Path(b) / sub / "gh.exe" for b in bases if b
+                for sub in ("GitHub CLI", r"Programs\GitHub CLI")]
+    if sys.platform == "darwin":
+        return [Path("/opt/homebrew/bin/gh"), Path("/usr/local/bin/gh"), home / ".local/bin/gh"]
+    return [Path("/usr/bin/gh"), Path("/usr/local/bin/gh"), Path("/snap/bin/gh"),
+            Path("/home/linuxbrew/.linuxbrew/bin/gh"), home / ".local/bin/gh"]
+
+
 def _find_gh():
+    """FACTORY_GH if set, else gh on PATH, else the first usual location that exists."""
+    override = os.environ.get("FACTORY_GH")
+    if override:
+        return override
     found = shutil.which("gh")
     if found:
         return found
-    if sys.platform == "win32":
-        for candidate in [r"C:\Program Files\GitHub CLI\gh.exe",
-                          r"C:\Program Files (x86)\GitHub CLI\gh.exe"]:
-            if Path(candidate).exists():
-                return candidate
-    return "gh"
+    return next((str(p) for p in _gh_candidates() if p.is_file()), "gh")
 
 
-_gh = _find_gh()
+GH = _find_gh()
 
 
 def gh(*args):
-    return run([_gh, *args]).stdout
+    return run([GH, *args]).stdout
 
 
 def gh_json(*args):
@@ -126,6 +138,20 @@ def job_dir(job_id):
 _locks = {}
 
 
+def _lock_exclusive(f):
+    """Block until this process holds an exclusive lock on f. Released when f closes."""
+    if os.name == "nt":
+        # msvcrt.LK_LOCK gives up after ~10s; keep trying so it blocks like flock.
+        while True:
+            try:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+                return
+            except OSError:
+                time.sleep(0.5)
+    fcntl.flock(f, fcntl.LOCK_EX)
+
+
 def load(job_id):
     """Read a job, holding its lock until this process exits."""
     path = job_dir(job_id) / "job.json"
@@ -133,10 +159,7 @@ def load(job_id):
         die(f"no job {job_id}")
     if job_id not in _locks:
         _locks[job_id] = open(job_dir(job_id) / ".lock", "w")
-        if fcntl:
-            fcntl.flock(_locks[job_id], fcntl.LOCK_EX)
-        else:
-            msvcrt.locking(_locks[job_id].fileno(), msvcrt.LK_LOCK, 1)
+        _lock_exclusive(_locks[job_id])
     return json.loads(path.read_text())
 
 
@@ -276,10 +299,9 @@ def transcripts_dir():
 
 
 def prompt_text(line):
-    entry = json.loads(line)
-    msg = entry.get("message")
+    msg = json.loads(line).get("message")
     if not isinstance(msg, dict):
-        return ""
+        return ""  # transcript lines without a message (summaries, metadata)
     content = msg.get("content", "")
     if isinstance(content, str):
         return content
@@ -291,15 +313,25 @@ def norm_path(text):
     return text.replace("\\", "/").lower()
 
 
+def frontmatter_model(agent):
+    """The `model:` an agent's .claude/agents/<agent>.md asks for, or None."""
+    path = REPO / ".claude" / "agents" / f"{agent}.md"
+    if not path.exists():
+        return None
+    m = re.search(r"^model:\s*(\S+)", path.read_text(encoding="utf-8"), re.M)
+    return m.group(1) if m else None
+
+
 def usage(job):
     """Token usage and API-equivalent cost of every subagent whose prompt names this job's folder.
 
     Claude Code writes each subagent's messages, with model and token usage, to
     <config>/projects/<project>/<session>/subagents/agent-<id>.jsonl, and its
-    type and description to agent-<id>.meta.json beside it. Every factory
-    prompt starts with `Job folder: <path>`, which ties a transcript to its job
-    across sessions. Returns one entry per subagent, oldest first. A model with
-    no price in config.json keeps its tokens and gets cost_usd None.
+    type, description and requested model to agent-<id>.meta.json beside it.
+    Every factory prompt starts with `Job folder: <path>`, which ties a
+    transcript to its job across sessions. Returns one entry per subagent and
+    model, oldest first. A model with no price in config.json keeps its tokens
+    and gets cost_usd None.
     """
     needle = norm_path(f"Job folder: {job_dir(job['id']).as_posix()}/")
     prices = CONFIG["prices_usd_per_mtok"]
@@ -318,6 +350,10 @@ def usage(job):
                     usage_by_message[msg["id"]] = (msg["model"], msg["usage"])
         meta_path = path.with_name(path.stem + ".meta.json")
         meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+        agent = meta.get("agentType", "unknown")
+        # Named on the Agent call (the reviewers), else the agent's frontmatter.
+        named = None if meta.get("modelNotNamed") else meta.get("model")
+        requested = named or frontmatter_model(agent)
         by_model = {}
         for model, u in usage_by_message.values():
             split = u.get("cache_creation") or {}
@@ -340,9 +376,12 @@ def usage(job):
             cost = None if p is None else round(sum(m[k] * p[k] for k in
                 ("input", "output", "cache_write_5m", "cache_write_1h", "cache_read")) / 1e6, 4)
             entries.append({
-                "agent": meta.get("agentType", "unknown"),
+                "agent": agent,
                 "description": meta.get("description", ""),
+                "requested_model": requested,
                 "model": model,
+                # An alias (opus, sonnet) matches any id that contains it.
+                "model_mismatch": bool(requested) and requested not in model,
                 "started": started,
                 "calls": m["calls"],
                 "input_tokens": m["input"],
