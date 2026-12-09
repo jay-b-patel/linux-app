@@ -1,6 +1,9 @@
+from datetime import datetime
 from flask import Flask
+
 app = Flask(__name__)
 
 @app.route("/")
 def hello():
-    return "Hello, World!"
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return f"Hello, World! Current date and time: {now}"
