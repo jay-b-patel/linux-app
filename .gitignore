@@ -67,3 +67,7 @@ ENV/
 # OS
 .DS_Store
 Thumbs.db
+
+# Software factory runtime
+/factory/jobs/
+/.worktrees/
