@@ -68,6 +68,9 @@ ENV/
 .DS_Store
 Thumbs.db
 
+# Claude Code local settings
+.claude/settings.json
+
 # Software factory runtime
 /factory/jobs/
 /.worktrees/
