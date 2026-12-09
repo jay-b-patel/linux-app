@@ -224,6 +224,13 @@
     letter-spacing: .08em; color: var(--muted);
   }
   .md .summary ul { margin: 0 0 .6em; }
+  .usage { border-collapse: collapse; font-family: var(--mono); font-size: 12px; width: 100%; margin-bottom: 14px; }
+  .usage th, .usage td { border-bottom: 1px solid var(--line); padding: 6px 8px; text-align: right; white-space: nowrap; }
+  .usage th { color: var(--muted); font-weight: 600; font-size: 11px; }
+  .usage th:first-child, .usage td:first-child, .usage th:nth-child(2), .usage td:nth-child(2) { text-align: left; }
+  .usage td .desc { display: block; color: var(--faint); font-size: 11px; }
+  .usage tfoot td { color: var(--text); font-weight: 600; border-bottom: 0; }
+  .usage .unpriced { color: var(--changes); }
 
   footer {
     padding: 0 32px 32px; font-family: var(--mono); font-size: 11px; color: var(--faint);
@@ -296,6 +303,7 @@ const COLUMNS = [
 const STAGES = new Set(COLUMNS.flatMap((c) => c.stages))
 const LIVE = new Set(['intake', 'spec', 'build', 'gate', 'review', 'approve', 'merging'])
 const SHORT = { code: 'code', ux: 'ux', ui: 'ui', security: 'sec' }
+const USAGE = 'usage' // drawer entry built from job.usage, not a file
 
 const $ = (id) => document.getElementById(id)
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) =>
@@ -358,6 +366,34 @@ function roundRow(job, n, v) {
   return `<div class="round"><span class="r">R${n}</span>${cells.join('')}</div>`
 }
 
+// cost_usd leaves out models with no price in config.json; mark it when it does.
+const money = (job) => `$${Number(job.cost_usd).toFixed(2)}${job.unpriced_models?.length ? '*' : ''}`
+const unpricedTitle = (job) => job.unpriced_models?.length
+  ? ` title="${esc(`excludes ${job.unpriced_models.join(', ')}: no price in factory/config.json`)}"` : ''
+const num = (n) => Number(n || 0).toLocaleString()
+
+function usageTable(job) {
+  const rows = job.usage || []
+  if (!rows.length) return '<p class="note">No subagent transcripts for this job yet.</p>'
+  const keys = ['calls', 'input_tokens', 'output_tokens', 'cache_write_tokens', 'cache_read_tokens']
+  const sum = Object.fromEntries(keys.map((k) => [k, rows.reduce((a, r) => a + (r[k] || 0), 0)]))
+  const cost = (c) => c === null ? '<span class="unpriced">no price</span>' : `$${c.toFixed(4)}`
+  const body = rows.map((r) => `<tr>
+      <td>${esc(r.agent)}<span class="desc">${esc(r.description)}</span></td>
+      <td>${esc(r.model)}</td>
+      ${keys.map((k) => `<td>${num(r[k])}</td>`).join('')}
+      <td>${cost(r.cost_usd)}</td></tr>`).join('')
+  const note = job.unpriced_models?.length
+    ? `<p class="note">* Total leaves out ${esc(job.unpriced_models.join(', '))}: add a price to <code>prices_usd_per_mtok</code> in factory/config.json.</p>` : ''
+  return `<h1>Tokens and cost</h1>
+    <table class="usage">
+      <thead><tr><th>agent</th><th>model</th><th>calls</th><th>input</th><th>output</th><th>cache write</th><th>cache read</th><th>cost</th></tr></thead>
+      <tbody>${body}</tbody>
+      <tfoot><tr><td>total</td><td></td>${keys.map((k) => `<td>${num(sum[k])}</td>`).join('')}<td>${money(job)}</td></tr></tfoot>
+    </table>${note}
+    <p class="note">Subagents only, API-equivalent prices. The orchestrator session is shared by every job and isn’t counted.</p>`
+}
+
 function elapsed(job) {
   const end = job.ended ? new Date(job.ended) : new Date()
   const min = Math.max(0, Math.floor((end - new Date(job.started)) / 60000))
@@ -385,7 +421,7 @@ function card(job, rounds) {
   const risk = job.intake?.risk
   const meta = [
     risk ? `<span class="risk-${esc(risk)}">${esc(risk)}</span>` : '',
-    `<span>$${Number(job.cost_usd).toFixed(2)}</span>`,
+    `<span${unpricedTitle(job)}>${money(job)}</span>`,
     `<span>${elapsed(job)}</span>`,
   ].join('')
   return `
@@ -430,7 +466,8 @@ async function render() {
   }
   const running = jobs.filter((j) => LIVE.has(j.stage)).length
   const cost = jobs.reduce((sum, j) => sum + Number(j.cost_usd), 0)
-  $('totals').textContent = `${running} running · $${cost.toFixed(2)} API-equivalent`
+  const unpriced = jobs.some((j) => j.unpriced_models?.length)
+  $('totals').textContent = `${running} running · $${cost.toFixed(2)}${unpriced ? '*' : ''} API-equivalent${unpriced ? ' (* some models unpriced)' : ''}`
 }
 
 async function poll() {
@@ -503,30 +540,33 @@ const firstLines = new Map()
 async function refreshDrawer() {
   const job = jobs.find((j) => j.id === openJobId)
   if (!job) return
-  $('d-num').textContent = `${job.id} · ${job.stage}${job.round ? ` · round ${job.round}` : ''} · $${Number(job.cost_usd).toFixed(2)} · ${elapsed(job)}`
+  $('d-num').textContent = `${job.id} · ${job.stage}${job.round ? ` · round ${job.round}` : ''} · ${money(job)} · ${elapsed(job)}`
   $('d-title').textContent = job.title
   $('d-links').innerHTML = links(job)
 
   const base = `jobs/${job.id}/`
   const files = sortFiles(await listFiles(base))
-  if (!openPath || !files.includes(openPath)) openPath = files[0] || null
+  files.push(USAGE)
+  if (!openPath || !files.includes(openPath)) openPath = files[0]
 
   let text = null
-  if (openPath) {
+  if (openPath === USAGE) {
+    text = usageTable(job)
+  } else {
     text = await fetchText(base + openPath)
     firstLines.set(base + openPath, text.split('\n')[0].trim())
   }
-  await Promise.all(files.filter((f) => !firstLines.has(base + f)).map(async (f) => {
+  await Promise.all(files.filter((f) => f !== USAGE && !firstLines.has(base + f)).map(async (f) => {
     firstLines.set(base + f, (await fetchText(base + f)).split('\n')[0].trim())
   }))
 
   let group = null
   $('d-files').innerHTML = files.map((f) => {
-    const g = f.includes('/') ? f.split('/')[0].replace('round-', 'Round ') : 'Job'
+    const g = f === USAGE ? 'Usage' : f.includes('/') ? f.split('/')[0].replace('round-', 'Round ') : 'Job'
     const head = g !== group ? `<div class="group">${esc(g)}</div>` : ''
     group = g
     const round = f.match(/^round-(\d+)\//)
-    const name = round
+    const name = f === USAGE ? 'tokens &amp; cost' : round
       ? `<span class="rn">R${round[1]} </span>${esc(f.split('/')[1].replace(/^review-|\.md$/g, ''))}`
       : esc(f)
     const t = tone(firstLines.get(base + f) || '')
@@ -536,7 +576,8 @@ async function refreshDrawer() {
 
   if (text !== openText) {
     openText = text
-    $('d-doc').innerHTML = text === null ? '<p class="note">Intake hasn’t written anything yet.</p>' : markdown(text)
+    $('d-doc').innerHTML = openPath === USAGE ? text
+      : text === null ? '<p class="note">Intake hasn’t written anything yet.</p>' : markdown(text)
   }
 }
 

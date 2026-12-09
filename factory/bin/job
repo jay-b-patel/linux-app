@@ -286,45 +286,73 @@ def prompt_text(line):
     return " ".join(b.get("text", "") for b in content if isinstance(b, dict))
 
 
-def cost_usd(job):
-    """API-equivalent cost of every subagent whose prompt names this job's folder.
+def norm_path(text):
+    """Windows paths reach prompts as c:/Repo/... or with backslashes; compare one form."""
+    return text.replace("\\", "/").lower()
+
+
+def usage(job):
+    """Token usage and API-equivalent cost of every subagent whose prompt names this job's folder.
 
     Claude Code writes each subagent's messages, with model and token usage, to
-    <config>/projects/<project>/<session>/subagents/agent-<id>.jsonl. Every
-    factory prompt starts with `Job folder: <path>`, which ties a transcript to
-    its job across sessions.
+    <config>/projects/<project>/<session>/subagents/agent-<id>.jsonl, and its
+    type and description to agent-<id>.meta.json beside it. Every factory
+    prompt starts with `Job folder: <path>`, which ties a transcript to its job
+    across sessions. Returns one entry per subagent, oldest first. A model with
+    no price in config.json keeps its tokens and gets cost_usd None.
     """
-    needle = f"Job folder: {job_dir(job['id'])}/"
+    needle = norm_path(f"Job folder: {job_dir(job['id']).as_posix()}/")
     prices = CONFIG["prices_usd_per_mtok"]
-    total = 0.0
+    entries = []
     for path in transcripts_dir().glob("*/subagents/agent-*.jsonl"):
-        with path.open() as f:
+        with path.open(encoding="utf-8") as f:
             first = f.readline()
-            if not first or needle not in prompt_text(first):
+            if not first or needle not in norm_path(prompt_text(first)):
                 continue
+            started = json.loads(first).get("timestamp")
             usage_by_message = {}
             for line in f:
                 entry = json.loads(line)
                 msg = entry.get("message")
                 if entry.get("type") == "assistant" and isinstance(msg, dict) and msg.get("usage"):
                     usage_by_message[msg["id"]] = (msg["model"], msg["usage"])
+        meta_path = path.with_name(path.stem + ".meta.json")
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+        by_model = {}
         for model, u in usage_by_message.values():
-            tokens = (u.get("input_tokens", 0) + u.get("output_tokens", 0)
-                      + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0))
-            if tokens == 0:
-                continue
-            if model not in prices:
-                die(f"no price for model {model} in factory/config.json prices_usd_per_mtok")
-            p = prices[model]
             split = u.get("cache_creation") or {}
             write_1h = split.get("ephemeral_1h_input_tokens", 0)
-            write_5m = u.get("cache_creation_input_tokens", 0) - write_1h
-            total += (u.get("input_tokens", 0) * p["input"]
-                      + u.get("output_tokens", 0) * p["output"]
-                      + write_5m * p["cache_write_5m"]
-                      + write_1h * p["cache_write_1h"]
-                      + u.get("cache_read_input_tokens", 0) * p["cache_read"]) / 1e6
-    return round(total, 2)
+            t = {
+                "input": u.get("input_tokens", 0),
+                "output": u.get("output_tokens", 0),
+                "cache_write_5m": u.get("cache_creation_input_tokens", 0) - write_1h,
+                "cache_write_1h": write_1h,
+                "cache_read": u.get("cache_read_input_tokens", 0),
+            }
+            if not any(t.values()):
+                continue
+            m = by_model.setdefault(model, {"calls": 0, **{k: 0 for k in t}})
+            m["calls"] += 1
+            for k, v in t.items():
+                m[k] += v
+        for model, m in by_model.items():
+            p = prices.get(model)
+            cost = None if p is None else round(sum(m[k] * p[k] for k in
+                ("input", "output", "cache_write_5m", "cache_write_1h", "cache_read")) / 1e6, 4)
+            entries.append({
+                "agent": meta.get("agentType", "unknown"),
+                "description": meta.get("description", ""),
+                "model": model,
+                "started": started,
+                "calls": m["calls"],
+                "input_tokens": m["input"],
+                "output_tokens": m["output"],
+                "cache_write_tokens": m["cache_write_5m"] + m["cache_write_1h"],
+                "cache_read_tokens": m["cache_read"],
+                "cost_usd": cost,
+            })
+    entries.sort(key=lambda e: e["started"] or "")
+    return entries
 
 
 # ---- Sync: fields derived from files ---------------------------------------
@@ -352,7 +380,9 @@ def sync(job):
                 line = first_line(rd / f"review-{r}.md")
                 m = re.fullmatch(r"VERDICT:\s*(PASS|CHANGES)", line or "")
                 job["reviews"][r] = m.group(1) if m else ("pending" if line is None else "invalid")
-    job["cost_usd"] = cost_usd(job)
+    job["usage"] = usage(job)
+    job["cost_usd"] = round(sum(e["cost_usd"] or 0 for e in job["usage"]), 2)
+    job["unpriced_models"] = sorted({e["model"] for e in job["usage"] if e["cost_usd"] is None})
     return job
 
 
